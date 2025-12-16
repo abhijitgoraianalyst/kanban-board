@@ -73,7 +73,7 @@ export function VoiceAgent({ onTaskCreated }: VoiceAgentProps) {
                 due_date: taskData.due_date,
                 user_id: user.id,
                 status: 'todo',
-            });
+            } as any);
 
             if (error) throw error;
 
