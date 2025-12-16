@@ -1,0 +1,1067 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { 
+  Layout, Calendar as CalendarIcon, Kanban, Plus, Search, 
+  CheckCircle2, Circle, Clock, Tag, Flag, MoreVertical, 
+  ChevronLeft, ChevronRight, X, Menu, Sun, Moon,
+  Play, Pause, RotateCcw, Save, Trash2, Repeat, CalendarDays,
+  Mic, MicOff, Loader2, Sparkles, Square, CheckSquare, XCircle,
+  Wand2, Settings, Download, Upload, LogIn, LogOut, User as UserIcon, Mail, Lock, AlertCircle
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken,
+  onAuthStateChanged,
+  setPersistence,
+  browserLocalPersistence,
+  User 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  addDoc, 
+  updateDoc, 
+  deleteDoc, 
+  onSnapshot, 
+  query, 
+  orderBy,
+  serverTimestamp,
+  enableIndexedDbPersistence,
+  writeBatch,
+  getDocs
+} from 'firebase/firestore';
+
+// --- Types ---
+
+type Priority = 'low' | 'medium' | 'high';
+type Status = 'backlog' | 'todo' | 'in-progress' | 'done';
+type Recurrence = 'none' | 'daily' | 'weekly' | 'monthly';
+
+interface Subtask {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+interface Task {
+  id: string;
+  title: string;
+  description: string;
+  status: Status;
+  priority: Priority;
+  dueDate: string;
+  tags: string[];
+  projectId: string;
+  subtasks: Subtask[];
+  isRecurring: boolean;
+  recurrenceRule: Recurrence;
+  estimatedMins: number;
+  createdAt: any;
+  updatedAt: any;
+}
+
+interface Project {
+  id: string;
+  name: string;
+  color: string;
+}
+
+// --- Hardcoded User UI Representation ---
+const HARDCODED_USER = {
+  email: 'abhijitgorai555@gmail.com',
+  name: 'Abhijit Gorai',
+  uid: 'hardcoded_single_user_mode' 
+};
+
+// --- Firebase Initialization ---
+
+let app, auth, db;
+try {
+  const firebaseConfig = JSON.parse((window as any).__firebase_config || '{}');
+  if (!firebaseConfig.apiKey) console.warn("Firebase Config missing.");
+  app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+  
+  // Attempt offline persistence
+  enableIndexedDbPersistence(db).catch((err) => {
+    console.log("Persistence warning:", err.code);
+  });
+} catch (e) {
+  console.error("Firebase init failed:", e);
+}
+
+const appId = typeof (window as any).__app_id !== 'undefined' ? (window as any).__app_id : 'zenith-task-default';
+const apiKey = ""; 
+
+// --- Helper Functions ---
+
+const formatDate = (date: Date): string => {
+  if (!date || isNaN(date.getTime())) return new Date().toISOString().split('T')[0];
+  return date.toISOString().split('T')[0];
+};
+
+const getPriorityColor = (p: string) => {
+  const priority = (p || 'medium').toLowerCase();
+  switch (priority) {
+    case 'high': return 'text-red-600 bg-red-100 dark:bg-red-900/30 dark:text-red-400';
+    case 'medium': return 'text-amber-600 bg-amber-100 dark:bg-amber-900/30 dark:text-amber-400';
+    case 'low': return 'text-blue-600 bg-blue-100 dark:bg-blue-900/30 dark:text-blue-400';
+    default: return 'text-gray-600 bg-gray-100 dark:text-gray-400 dark:bg-gray-800';
+  }
+};
+
+const getNextRecurrenceDate = (dateStr: string, rule: Recurrence): string => {
+  const date = new Date(dateStr);
+  if (rule === 'daily') date.setDate(date.getDate() + 1);
+  if (rule === 'weekly') date.setDate(date.getDate() + 7);
+  if (rule === 'monthly') date.setMonth(date.getMonth() + 1);
+  return formatDate(date);
+};
+
+// --- Components ---
+
+const Modal = ({ isOpen, onClose, children, title }: any) => {
+  if (!isOpen) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200">
+      <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto transform transition-all scale-100">
+        <div className="flex items-center justify-between p-6 border-b border-gray-100 dark:border-gray-700">
+          <h2 className="text-xl font-bold text-gray-800 dark:text-white">{title}</h2>
+          <button onClick={onClose} className="p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition-colors">
+            <X className="w-5 h-5 text-gray-500" />
+          </button>
+        </div>
+        <div className="p-6">
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const TaskCard = ({ 
+  task, 
+  isSelected, 
+  onToggleSelect, 
+  onEdit, 
+  onDelete, 
+  onToggleComplete, 
+  onDragStart 
+}: {
+  task: Task, 
+  isSelected: boolean, 
+  onToggleSelect: (id: string) => void,
+  onEdit: (task: Task) => void,
+  onDelete: (id: string) => void,
+  onToggleComplete: (task: Task) => void,
+  onDragStart: (e: React.DragEvent, id: string) => void
+}) => {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  // Safe accessors to prevent crashes
+  const priorityLabel = (task.priority || 'Medium').toUpperCase();
+  const dateObj = new Date(task.dueDate);
+  const isValidDate = !isNaN(dateObj.getTime());
+
+  return (
+    <div 
+      draggable
+      onDragStart={(e) => onDragStart(e, task.id)}
+      onClick={() => onEdit(task)}
+      className={`
+        group relative p-4 mb-3 bg-white dark:bg-gray-800 rounded-xl shadow-sm border 
+        ${isSelected ? 'border-blue-500 ring-1 ring-blue-500' : 'border-gray-100 dark:border-gray-700'}
+        hover:shadow-md transition-all cursor-pointer select-none active:scale-[0.98]
+        ${task.status === 'done' ? 'opacity-60 grayscale-[0.5]' : ''}
+      `}
+    >
+      <div className="flex items-start justify-between mb-2">
+        <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${getPriorityColor(task.priority)}`}>
+          {priorityLabel}
+        </span>
+        
+        <button 
+          onClick={(e) => { e.stopPropagation(); onToggleSelect(task.id); }}
+          className={`
+             p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors
+             ${isSelected ? 'text-blue-600' : 'text-gray-300 dark:text-gray-600 hover:text-gray-500'}
+          `}
+        >
+           {isSelected ? <CheckSquare className="w-5 h-5" /> : <Square className="w-5 h-5" />}
+        </button>
+      </div>
+      
+      <h3 className={`font-semibold text-gray-800 dark:text-gray-200 mb-2 ${task.status === 'done' ? 'line-through' : ''} pr-6`}>
+        {task.title || 'Untitled Task'}
+      </h3>
+      
+      <div className="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400 mt-3">
+        <div className="flex items-center gap-2">
+          {isValidDate && (
+            <div className={`flex items-center gap-1 ${dateObj < new Date() && task.status !== 'done' ? 'text-red-500 font-bold' : ''}`}>
+              <CalendarIcon className="w-3 h-3" />
+              {dateObj.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+            </div>
+          )}
+          {task.isRecurring && <Repeat className="w-3 h-3 text-gray-400" />}
+        </div>
+        
+        <div className="flex items-center gap-1">
+           <button
+             onClick={(e) => {
+               e.stopPropagation();
+               if (confirmDelete) {
+                 onDelete(task.id);
+               } else {
+                 setConfirmDelete(true);
+                 setTimeout(() => setConfirmDelete(false), 3000);
+               }
+             }}
+             onMouseLeave={() => setConfirmDelete(false)}
+             className={`
+               p-1.5 rounded-full transition-all duration-200 
+               ${confirmDelete 
+                 ? 'bg-red-500 text-white opacity-100 scale-100' 
+                 : 'opacity-0 group-hover:opacity-100 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20'
+               }
+             `}
+             title={confirmDelete ? "Click to Confirm Delete" : "Delete Task"}
+           >
+             <Trash2 className="w-4 h-4" />
+           </button>
+
+           <button 
+            onClick={(e) => { e.stopPropagation(); onToggleComplete(task); }}
+            className="p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition-colors"
+          >
+            {task.status === 'done' ? 
+              <CheckCircle2 className="w-5 h-5 text-green-500" /> : 
+              <Circle className="w-5 h-5 text-gray-400" />
+            }
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const KanbanColumn = ({ 
+  status, 
+  title, 
+  tasks, 
+  selectedTaskIds,
+  onDrop, 
+  onDragOver,
+  onEdit,
+  onDelete,
+  onToggleComplete,
+  onToggleSelect,
+  onDragStart
+}: any) => {
+  return (
+    <div 
+      onDrop={(e) => onDrop(e, status)}
+      onDragOver={onDragOver}
+      className="flex-1 min-w-[280px] flex flex-col h-full"
+    >
+      <div className="flex items-center justify-between mb-4 px-2">
+        <h2 className="font-bold text-gray-700 dark:text-gray-300 flex items-center gap-2">
+          <span className={`w-2 h-2 rounded-full ${status === 'done' ? 'bg-green-500' : status === 'in-progress' ? 'bg-blue-500' : 'bg-gray-400'}`} />
+          {title}
+          <span className="ml-2 text-xs font-normal text-gray-400 bg-gray-100 dark:bg-gray-800 px-2 py-0.5 rounded-full">
+            {tasks.length}
+          </span>
+        </h2>
+      </div>
+      <div className="flex-1 p-2 bg-gray-50/50 dark:bg-gray-900/20 rounded-2xl overflow-y-auto min-h-[150px]">
+        {tasks.map((task: Task) => (
+          <TaskCard 
+            key={task.id} 
+            task={task} 
+            isSelected={selectedTaskIds.includes(task.id)}
+            onToggleSelect={onToggleSelect}
+            onEdit={onEdit}
+            onDelete={onDelete}
+            onToggleComplete={onToggleComplete}
+            onDragStart={onDragStart}
+          />
+        ))}
+        {tasks.length === 0 && (
+          <div className="h-full flex flex-col items-center justify-center text-gray-400 text-sm border-2 border-dashed border-gray-200 dark:border-gray-800 rounded-xl m-2">
+            <span className="opacity-50">Drop tasks here</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// Calendar View Component
+const CalendarView = ({ tasks, onEdit }: { tasks: Task[], onEdit: (task: Task) => void }) => {
+  const [currentDate, setCurrentDate] = useState(new Date());
+  
+  const daysInMonth = new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 0).getDate();
+  const firstDay = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1).getDay();
+  
+  const days = [];
+  for (let i = 0; i < firstDay; i++) days.push(null);
+  for (let i = 1; i <= daysInMonth; i++) days.push(new Date(currentDate.getFullYear(), currentDate.getMonth(), i));
+
+  const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+  return (
+    <div className="h-full flex flex-col bg-white dark:bg-gray-800 rounded-3xl shadow-sm border border-gray-100 dark:border-gray-700 overflow-hidden">
+      <div className="flex items-center justify-between p-6 border-b border-gray-100 dark:border-gray-700">
+        <div className="flex items-center gap-4">
+          <h2 className="text-2xl font-bold text-gray-800 dark:text-white">
+            {monthNames[currentDate.getMonth()]} {currentDate.getFullYear()}
+          </h2>
+          <div className="flex gap-1">
+            <button onClick={() => setCurrentDate(new Date(currentDate.setMonth(currentDate.getMonth() - 1)))} className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><ChevronLeft /></button>
+            <button onClick={() => setCurrentDate(new Date())} className="px-3 py-1 text-sm font-medium hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg">Today</button>
+            <button onClick={() => setCurrentDate(new Date(currentDate.setMonth(currentDate.getMonth() + 1)))} className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><ChevronRight /></button>
+          </div>
+        </div>
+      </div>
+      
+      <div className="flex-1 grid grid-cols-7 grid-rows-6 gap-px bg-gray-200 dark:bg-gray-700">
+        {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(d => (
+          <div key={d} className="bg-gray-50 dark:bg-gray-800 p-2 text-center text-xs font-semibold text-gray-500 uppercase tracking-wider">
+            {d}
+          </div>
+        ))}
+        {days.map((date, idx) => {
+          if (!date) return <div key={`empty-${idx}`} className="bg-white dark:bg-gray-900" />;
+          const dateStr = formatDate(date);
+          const dayTasks = tasks.filter(t => t.dueDate === dateStr);
+          const isToday = dateStr === formatDate(new Date());
+
+          return (
+            <div 
+              key={dateStr} 
+              onClick={() => {
+                // Future: Open new task modal for this date
+              }}
+              className={`bg-white dark:bg-gray-900 p-2 min-h-[100px] hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors cursor-pointer group`}
+            >
+              <div className={`flex justify-between items-start mb-1`}>
+                <span className={`text-sm font-medium w-7 h-7 flex items-center justify-center rounded-full ${isToday ? 'bg-blue-600 text-white' : 'text-gray-700 dark:text-gray-300'}`}>
+                  {date.getDate()}
+                </span>
+                <button className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-blue-500">
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="space-y-1 overflow-y-auto max-h-[80px] custom-scrollbar">
+                {dayTasks.map(task => (
+                  <div 
+                    key={task.id}
+                    onClick={(e) => { e.stopPropagation(); onEdit(task); }}
+                    className={`text-[10px] px-1.5 py-1 rounded border-l-2 truncate ${
+                      task.status === 'done' ? 'bg-gray-100 text-gray-400 border-gray-300 dark:bg-gray-800 dark:border-gray-700' : 
+                      (task.priority || '').toLowerCase() === 'high' ? 'bg-red-50 text-red-700 border-red-500 dark:bg-red-900/20 dark:text-red-300' :
+                      'bg-blue-50 text-blue-700 border-blue-500 dark:bg-blue-900/20 dark:text-blue-300'
+                    }`}
+                  >
+                    {task.title}
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+const TaskForm = ({ 
+  editingTask, 
+  initialData,
+  projects, 
+  onClose, 
+  onSave, 
+  onDelete 
+}: { 
+  editingTask: Task | null, 
+  initialData?: Partial<Task> | null,
+  projects: Project[], 
+  onClose: () => void, 
+  onSave: (data: Partial<Task>) => void,
+  onDelete: (id: string) => void
+}) => {
+  const [formData, setFormData] = useState<Partial<Task>>({
+    title: '',
+    description: '',
+    status: 'todo',
+    priority: 'medium',
+    dueDate: formatDate(new Date()),
+    isRecurring: false,
+    recurrenceRule: 'daily',
+    tags: [],
+    subtasks: [],
+    projectId: ''
+  });
+
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [newTag, setNewTag] = useState('');
+  const [aiLoading, setAiLoading] = useState<'subtasks' | 'desc' | 'tags' | null>(null);
+
+  // Split initialization logic to prevent overwriting user input when projects load
+  useEffect(() => {
+    if (editingTask) {
+      setFormData({ ...editingTask });
+      setShowDeleteConfirm(false); 
+    } else if (initialData) {
+      setFormData(prev => ({
+        ...prev,
+        ...initialData,
+        status: initialData.status || 'todo',
+        priority: initialData.priority || 'medium',
+        dueDate: initialData.dueDate || formatDate(new Date()),
+        subtasks: initialData.subtasks || [],
+        tags: initialData.tags || [],
+        projectId: initialData.projectId || ''
+      }));
+      setShowDeleteConfirm(false);
+    } else {
+      // Initialize with defaults if opening fresh
+      setFormData(prev => {
+          if (prev.title) return prev; // Don't wipe if user started typing
+          return {
+            title: '',
+            description: '',
+            status: 'todo',
+            priority: 'medium',
+            dueDate: formatDate(new Date()),
+            isRecurring: false,
+            recurrenceRule: 'daily',
+            tags: [],
+            subtasks: [],
+            projectId: ''
+          };
+      });
+      setShowDeleteConfirm(false);
+    }
+  }, [editingTask, initialData]);
+
+  // Separate effect to set default project ONLY if none selected
+  useEffect(() => {
+    if (!formData.projectId && projects.length > 0) {
+        setFormData(prev => ({
+            ...prev,
+            projectId: projects[0].id
+        }));
+    }
+  }, [projects]); // Removed formData.projectId to prevent loops
+
+  const generateAiSubtasks = async () => {
+    if (!formData.title) return;
+    setAiLoading('subtasks');
+    try {
+      const prompt = `
+        You are a task management assistant.
+        Break down the following task into 3-5 concise, actionable subtasks.
+        Task Title: "${formData.title}"
+        Task Description: "${formData.description}"
+        Return ONLY a JSON object with this format: { "subtasks": ["string", "string"] }
+      `;
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json" } }) }
+      );
+      const data = await response.json();
+      const result = JSON.parse(data.candidates[0].content.parts[0].text);
+      setFormData(prev => ({ ...prev, subtasks: [...(prev.subtasks || []), ...result.subtasks.map((text: string) => ({ id: crypto.randomUUID(), text, done: false }))] }));
+    } catch (e) { console.error("AI Subtasks Error:", e); }
+    setAiLoading(null);
+  };
+
+  const refineAiDescription = async () => {
+    if (!formData.description) return;
+    setAiLoading('desc');
+    try {
+      const prompt = `Rewrite "${formData.description}" to be professional and clear. Return pure text.`;
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }) }
+      );
+      const data = await response.json();
+      setFormData(prev => ({ ...prev, description: data.candidates[0].content.parts[0].text }));
+    } catch (e) { console.error("AI Desc Error:", e); }
+    setAiLoading(null);
+  };
+
+  const suggestAiTags = async () => {
+    setAiLoading('tags');
+    try {
+      const prompt = `Suggest 3 short tags for Task: "${formData.title}". Return JSON: { "tags": ["tag1", "tag2"] }`;
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json" } }) }
+      );
+      const data = await response.json();
+      const result = JSON.parse(data.candidates[0].content.parts[0].text);
+      const currentTags = new Set(formData.tags || []);
+      result.tags.forEach((t: string) => currentTags.add(t.toLowerCase()));
+      setFormData(prev => ({ ...prev, tags: Array.from(currentTags) }));
+    } catch (e) { console.error("AI Tags Error:", e); }
+    setAiLoading(null);
+  };
+
+  const handleAddTag = () => {
+    if (newTag && !formData.tags?.includes(newTag)) {
+      setFormData(prev => ({ ...prev, tags: [...(prev.tags || []), newTag] }));
+      setNewTag('');
+    }
+  };
+
+  const handleAddSubtask = () => setFormData(prev => ({ ...prev, subtasks: [...(prev.subtasks || []), { id: crypto.randomUUID(), text: '', done: false }] }));
+  const handleUpdateSubtask = (id: string, text: string) => setFormData(prev => ({ ...prev, subtasks: prev.subtasks?.map(s => s.id === id ? { ...s, text } : s) }));
+  const handleRemoveSubtask = (id: string) => setFormData(prev => ({ ...prev, subtasks: prev.subtasks?.filter(s => s.id !== id) }));
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formData.title) return;
+    onSave(formData);
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-6">
+      <div>
+        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Title</label>
+        <input type="text" autoFocus value={formData.title} onChange={e => setFormData({...formData, title: e.target.value})} className="w-full px-4 py-2 rounded-xl border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none" placeholder="What needs to be done?" />
+      </div>
+      <div className="grid grid-cols-2 gap-4">
+        <div>
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Status</label>
+          <select value={formData.status} onChange={e => setFormData({...formData, status: e.target.value as Status})} className="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white">
+            <option value="backlog">Backlog</option><option value="todo">To Do</option><option value="in-progress">In Progress</option><option value="done">Done</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Priority</label>
+          <select value={formData.priority} onChange={e => setFormData({...formData, priority: e.target.value as Priority})} className="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white">
+            <option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option>
+          </select>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-4">
+        <div>
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Due Date</label>
+          <input type="date" value={formData.dueDate} onChange={e => setFormData({...formData, dueDate: e.target.value})} className="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white" />
+        </div>
+        <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Project</label>
+            <select 
+                value={formData.projectId} 
+                onChange={e => setFormData({...formData, projectId: e.target.value})} 
+                className="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white"
+            >
+              {projects.length === 0 && <option value="">Loading projects...</option>}
+              {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+        </div>
+      </div>
+      <div className="p-4 rounded-xl bg-gray-50 dark:bg-gray-700/50 border border-gray-100 dark:border-gray-600">
+        <div className="flex items-center gap-3">
+          <input type="checkbox" id="recurrence" checked={formData.isRecurring} onChange={e => setFormData({...formData, isRecurring: e.target.checked})} className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500" />
+          <label htmlFor="recurrence" className="text-sm font-medium text-gray-700 dark:text-gray-300">Recurring Task</label>
+        </div>
+        {formData.isRecurring && (
+          <div className="mt-3 ml-7">
+              <select value={formData.recurrenceRule} onChange={e => setFormData({...formData, recurrenceRule: e.target.value as Recurrence})} className="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white">
+              <option value="daily">Every Day</option><option value="weekly">Every Week</option><option value="monthly">Every Month</option>
+            </select>
+          </div>
+        )}
+      </div>
+      <div>
+         <div className="flex items-center justify-between mb-1">
+           <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Tags</label>
+           <button type="button" onClick={suggestAiTags} disabled={aiLoading === 'tags'} className="text-xs flex items-center gap-1 text-purple-600 hover:text-purple-700 dark:text-purple-400 font-medium">{aiLoading === 'tags' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />} Suggest Tags</button>
+         </div>
+         <div className="flex flex-wrap gap-2 mb-2">
+           {formData.tags?.map(tag => (
+             <span key={tag} className="px-2 py-1 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 rounded text-xs flex items-center gap-1">
+               {tag} <button type="button" onClick={() => setFormData(prev => ({ ...prev, tags: prev.tags?.filter(t => t !== tag)}))} className="hover:text-red-500"><X className="w-3 h-3" /></button>
+             </span>
+           ))}
+         </div>
+         <div className="flex gap-2">
+           <input type="text" value={newTag} onChange={e => setNewTag(e.target.value)} onKeyDown={e => e.key === 'Enter' && (e.preventDefault(), handleAddTag())} placeholder="Add a tag..." className="flex-1 px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white" />
+           <button type="button" onClick={handleAddTag} className="px-3 py-1.5 bg-gray-100 dark:bg-gray-700 rounded-lg text-sm font-medium text-gray-900 dark:text-white">Add</button>
+         </div>
+      </div>
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Subtasks</label>
+          <button type="button" onClick={generateAiSubtasks} disabled={aiLoading === 'subtasks' || !formData.title} className="text-xs flex items-center gap-1 text-purple-600 hover:text-purple-700 dark:text-purple-400 font-medium disabled:opacity-50">{aiLoading === 'subtasks' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />} Magic Breakdown</button>
+        </div>
+        <div className="space-y-2 mb-2">
+           {formData.subtasks?.map((subtask, index) => (
+             <div key={subtask.id} className="flex items-center gap-2 group">
+                <div className="text-gray-400 text-xs w-4">{index + 1}.</div>
+                <input type="text" value={subtask.text} onChange={(e) => handleUpdateSubtask(subtask.id, e.target.value)} className="flex-1 bg-transparent border-b border-gray-200 dark:border-gray-700 focus:border-blue-500 outline-none text-sm py-1 text-gray-900 dark:text-white" placeholder="Subtask..." />
+                <button type="button" onClick={() => handleRemoveSubtask(subtask.id)} className="opacity-0 group-hover:opacity-100 p-1 text-gray-400 hover:text-red-500 transition-all"><X className="w-4 h-4" /></button>
+             </div>
+           ))}
+        </div>
+        <button type="button" onClick={handleAddSubtask} className="text-xs flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium"><Plus className="w-3 h-3" /> Add Subtask</button>
+      </div>
+      <div>
+        <div className="flex items-center justify-between mb-1">
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Description</label>
+          <button type="button" onClick={refineAiDescription} disabled={aiLoading === 'desc' || !formData.description} className="text-xs flex items-center gap-1 text-purple-600 hover:text-purple-700 dark:text-purple-400 font-medium disabled:opacity-50">{aiLoading === 'desc' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />} Polish</button>
+        </div>
+        <textarea rows={4} value={formData.description} onChange={e => setFormData({...formData, description: e.target.value})} className="w-full px-4 py-2 rounded-xl border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none transition-all resize-none" placeholder="Add details..." />
+      </div>
+      <div className="flex gap-3 pt-4 border-t border-gray-100 dark:border-gray-700 items-center">
+        {editingTask && (
+          showDeleteConfirm ? (
+            <div className="flex items-center gap-2 animate-in slide-in-from-left-2 duration-200">
+              <button type="button" onClick={() => onDelete(editingTask.id)} className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors text-sm font-medium whitespace-nowrap">Confirm Delete?</button>
+              <button type="button" onClick={() => setShowDeleteConfirm(false)} className="p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><X className="w-5 h-5" /></button>
+            </div>
+          ) : (
+            <button type="button" onClick={() => setShowDeleteConfirm(true)} className="px-4 py-2 text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors" title="Delete Task"><Trash2 className="w-5 h-5" /></button>
+          )
+        )}
+        <div className="flex-1"></div>
+        <button type="button" onClick={onClose} className="px-6 py-2 text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700 rounded-lg font-medium transition-colors">Cancel</button>
+        <button type="submit" className="px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium shadow-lg shadow-blue-500/30 transition-all transform active:scale-95">{editingTask ? 'Save Changes' : 'Create Task'}</button>
+      </div>
+    </form>
+  );
+};
+
+// --- Main Application Component ---
+
+export default function ZenithTaskApp() {
+  const [user, setUser] = useState<User | null>(null); // This is the REAL firebase user
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [view, setView] = useState<'kanban' | 'calendar'>('kanban');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  
+  // Initialize dark mode from local storage or system preference
+  const [darkMode, setDarkMode] = useState(() => {
+    const saved = localStorage.getItem('zenith_dark_mode');
+    if (saved !== null) return JSON.parse(saved);
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+
+  const [searchQuery, setSearchQuery] = useState('');
+  
+  // New States
+  const [isProjectModalOpen, setIsProjectModalOpen] = useState(false);
+  const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectColor, setNewProjectColor] = useState('blue');
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+  const [isTaskModalOpen, setIsTaskModalOpen] = useState(false);
+  const [editingTask, setEditingTask] = useState<Task | null>(null);
+  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [aiDraftTask, setAiDraftTask] = useState<Partial<Task> | null>(null);
+  const [isListening, setIsListening] = useState(false);
+  const [isProcessingVoice, setIsProcessingVoice] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceTranscript, setVoiceTranscript] = useState('');
+  const [pomoActive, setPomoActive] = useState(false);
+  const [pomoTime, setPomoTime] = useState(25 * 60);
+  const [pomoMode, setPomoMode] = useState<'work' | 'break'>('work');
+  
+  // Persist Dark Mode
+  useEffect(() => {
+    localStorage.setItem('zenith_dark_mode', JSON.stringify(darkMode));
+  }, [darkMode]);
+
+  // Initialize Background Auth (Required for Firestore Security Rules)
+  // We need to actually authenticate as *someone* (anonymous) to talk to Firebase.
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (!auth.currentUser) {
+           await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.warn("Background auth failed:", e);
+      }
+    };
+    initAuth();
+    
+    // Listen for auth state changes to update the 'user' state
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+        setUser(firebaseUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Data Fetching
+  useEffect(() => {
+    if (!user || !db) return;
+    
+    // Using user-specific path to avoid permission errors
+    const tasksQuery = query(collection(db, 'artifacts', appId, 'users', user.uid, 'tasks'), orderBy('updatedAt', 'desc'));
+    const unsubTasks = onSnapshot(tasksQuery, (snapshot) => {
+      setTasks(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Task)));
+    }, (error) => console.log("Task sync warning:", error.code));
+
+    const projectsQuery = query(collection(db, 'artifacts', appId, 'users', user.uid, 'projects'));
+    const unsubProjects = onSnapshot(projectsQuery, (snapshot) => {
+      const projList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Project));
+      if (projList.length === 0) {
+        const batch = writeBatch(db);
+        batch.set(doc(collection(db, 'artifacts', appId, 'users', user.uid, 'projects')), { name: 'Personal', color: 'blue' });
+        batch.set(doc(collection(db, 'artifacts', appId, 'users', user.uid, 'projects')), { name: 'Work', color: 'purple' });
+        batch.commit().catch(e => console.log("Init project error:", e));
+      }
+      setProjects(projList);
+    }, (error) => console.log("Project sync warning:", error.code));
+    return () => { unsubTasks(); unsubProjects(); };
+  }, [user]);
+
+  useEffect(() => {
+    let interval: any;
+    if (pomoActive && pomoTime > 0) {
+      interval = setInterval(() => setPomoTime(t => t - 1), 1000);
+    } else if (pomoTime === 0) {
+      setPomoActive(false);
+      if (pomoMode === 'work') { setPomoMode('break'); setPomoTime(5 * 60); } 
+      else { setPomoMode('work'); setPomoTime(25 * 60); }
+    }
+    return () => clearInterval(interval);
+  }, [pomoActive, pomoTime, pomoMode]);
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProjectName || !db || !user) return;
+    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'projects'), { name: newProjectName, color: newProjectColor });
+    setIsProjectModalOpen(false); setNewProjectName(''); setNewProjectColor('blue');
+  };
+
+  const handleSaveTask = async (taskData: Partial<Task>) => {
+    if (!db || !user) return;
+    
+    const finalProjectId = taskData.projectId || projects[0]?.id || 'default';
+
+    if (editingTask) {
+       await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'tasks', editingTask.id), { ...taskData, projectId: finalProjectId, updatedAt: serverTimestamp() });
+    } else {
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'tasks'), {
+        ...taskData, 
+        createdAt: serverTimestamp(), 
+        updatedAt: serverTimestamp(),
+        subtasks: taskData.subtasks || [], 
+        tags: taskData.tags || [], 
+        projectId: finalProjectId 
+      });
+    }
+    setIsTaskModalOpen(false); setEditingTask(null); setAiDraftTask(null);
+  };
+
+  const handleUpdateTaskStatus = async (taskId: string, status: Status) => {
+    if (!db || !user) return;
+    await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'tasks', taskId), { status, updatedAt: serverTimestamp() });
+  };
+
+  const handleDeleteTask = async (taskId: string) => {
+    if (!db || !user) return;
+    await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'tasks', taskId));
+    setIsTaskModalOpen(false); setSelectedTaskIds(prev => prev.filter(id => id !== taskId));
+  };
+
+  const handleBulkDelete = async () => {
+    if (!db || !user || selectedTaskIds.length === 0) return;
+    const batch = writeBatch(db);
+    selectedTaskIds.forEach(id => batch.delete(doc(db, 'artifacts', appId, 'users', user.uid, 'tasks', id)));
+    await batch.commit(); setSelectedTaskIds([]);
+  };
+
+  const handleToggleSelection = (taskId: string) => {
+    setSelectedTaskIds(prev => {
+      if (prev.includes(taskId)) return prev.filter(id => id !== taskId);
+      return [...prev, taskId];
+    });
+  };
+
+  const handleToggleComplete = async (task: Task) => {
+    if (!db || !user) return;
+    const newStatus = task.status === 'done' ? 'todo' : 'done';
+    if (task.isRecurring && newStatus === 'done' && task.recurrenceRule !== 'none') {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'artifacts', appId, 'users', user.uid, 'tasks', task.id), { status: 'done', updatedAt: serverTimestamp() });
+      batch.set(doc(collection(db, 'artifacts', appId, 'users', user.uid, 'tasks')), {
+        ...task, id: doc(collection(db, 'artifacts', appId, 'users', user.uid, 'tasks')).id,
+        status: 'todo', dueDate: getNextRecurrenceDate(task.dueDate || formatDate(new Date()), task.recurrenceRule),
+        createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+      });
+      await batch.commit();
+    } else {
+      await handleUpdateTaskStatus(task.id, newStatus);
+    }
+  };
+
+  const handleExportData = async () => {
+    if (!db || !user) return;
+    const tasksSnapshot = await getDocs(collection(db, 'artifacts', appId, 'users', user.uid, 'tasks'));
+    const projectsSnapshot = await getDocs(collection(db, 'artifacts', appId, 'users', user.uid, 'projects'));
+    
+    const exportData = {
+      tasks: tasksSnapshot.docs.map(d => ({...d.data(), id: d.id})),
+      projects: projectsSnapshot.docs.map(d => ({...d.data(), id: d.id})),
+      exportedAt: new Date().toISOString(),
+      user: HARDCODED_USER.email
+    };
+
+    const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `zenith-backup-${formatDate(new Date())}.json`;
+    a.click();
+  };
+
+  const handleImportData = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !db || !user) return;
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const data = JSON.parse(event.target?.result as string);
+        const batch = writeBatch(db);
+        data.projects?.forEach((p: any) => {
+           const ref = doc(collection(db, 'artifacts', appId, 'users', user.uid, 'projects'));
+           batch.set(ref, { name: p.name, color: p.color });
+        });
+        data.tasks?.forEach((t: any) => {
+           const ref = doc(collection(db, 'artifacts', appId, 'users', user.uid, 'tasks'));
+           const { id, ...taskData } = t;
+           batch.set(ref, { ...taskData, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+        });
+        await batch.commit();
+        alert('Data imported successfully!');
+        setIsSettingsModalOpen(false);
+      } catch (err) {
+        console.error("Import failed", err);
+        alert("Failed to import data. Invalid JSON.");
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const processVoiceCommand = async (transcript: string) => {
+    setIsProcessingVoice(true);
+    setVoiceError(null);
+    try {
+      const prompt = `Extract task from: "${transcript}". Return JSON: {title, priority, dueDate, isRecurring, recurrenceRule, description}. Today: ${new Date().toISOString()}`;
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json" } })
+      });
+      const data = await response.json();
+      const extractedTask = JSON.parse(data.candidates[0].content.parts[0].text);
+      setAiDraftTask({ ...extractedTask, tags: ['voice-created'] });
+      setEditingTask(null); setIsTaskModalOpen(true);
+    } catch (err) { setVoiceError("Failed to process voice."); }
+    finally { setIsProcessingVoice(false); setIsListening(false); setVoiceTranscript(''); }
+  };
+
+  const startListening = () => {
+    if (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window)) { alert("Browser not supported."); return; }
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const recognition = new SpeechRecognition();
+    recognition.continuous = false; recognition.interimResults = true; recognition.lang = 'en-US';
+    let hasResult = false;
+    recognition.onstart = () => { setIsListening(true); setVoiceError(null); setVoiceTranscript(''); };
+    recognition.onresult = (event: any) => {
+      let interim = ''; let final = '';
+      for (let i = event.resultIndex; i < event.results.length; ++i) {
+        if (event.results[i].isFinal) final += event.results[i][0].transcript;
+        else interim += event.results[i][0].transcript;
+      }
+      setVoiceTranscript(final || interim);
+      if (final && !hasResult) { hasResult = true; try { recognition.stop(); } catch(e) {} processVoiceCommand(final); }
+    };
+    recognition.onerror = (e: any) => { if (e.error !== 'no-speech') { setIsListening(false); setVoiceError("Could not hear you."); }};
+    recognition.onend = () => { if (!hasResult && !isProcessingVoice) setIsListening(false); };
+    recognition.start();
+  };
+
+  const onDragStart = (e: React.DragEvent, taskId: string) => { setDraggedTaskId(taskId); e.dataTransfer.effectAllowed = 'move'; };
+  const onDrop = async (e: React.DragEvent, status: Status) => { e.preventDefault(); if (draggedTaskId) { await handleUpdateTaskStatus(draggedTaskId, status); setDraggedTaskId(null); }};
+  const onDragOver = (e: React.DragEvent) => { e.preventDefault(); };
+
+  const filteredTasks = useMemo(() => tasks.filter(t => t.title.toLowerCase().includes(searchQuery.toLowerCase()) || t.tags.some(tag => tag.toLowerCase().includes(searchQuery.toLowerCase()))), [tasks, searchQuery]);
+
+  return (
+    <div className={`${darkMode ? 'dark' : ''} h-screen w-full overflow-hidden flex flex-col md:flex-row bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100 font-sans`}>
+      <aside className={`hidden md:flex flex-col w-64 bg-white dark:bg-gray-800 border-r border-gray-100 dark:border-gray-700 transition-all duration-300 ${!sidebarOpen ? '-ml-64' : ''}`}>
+        <div className="p-6 flex items-center gap-3">
+          <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center text-white font-bold text-xl shadow-blue-500/50 shadow-lg">Z</div>
+          <h1 className="font-bold text-xl tracking-tight">ZenithTask v1.3</h1>
+        </div>
+        
+        {/* User Profile Widget */}
+        <div className="px-4 py-2">
+            <div className="p-3 bg-gray-50 dark:bg-gray-700/50 rounded-xl">
+              <div className="flex items-center gap-2 mb-2">
+                <div className="w-8 h-8 bg-blue-100 dark:bg-blue-900 rounded-full flex items-center justify-center text-blue-600 dark:text-blue-300 font-bold">
+                  {HARDCODED_USER.name.charAt(0)}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-medium text-gray-900 dark:text-white truncate">{HARDCODED_USER.name}</p>
+                  <p className="text-[10px] text-gray-500 truncate">{HARDCODED_USER.email}</p>
+                </div>
+              </div>
+              <div className="w-full flex items-center justify-center gap-2 py-1 text-[10px] text-green-600 bg-green-50 dark:bg-green-900/20 rounded-lg">
+                <CheckCircle2 className="w-3 h-3" /> Data Persisted
+              </div>
+            </div>
+        </div>
+
+        <nav className="flex-1 px-4 space-y-1 mt-2">
+          <button onClick={() => setView('kanban')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${view === 'kanban' ? 'bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400 font-medium' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700/50'}`}><Kanban className="w-5 h-5" /> Kanban Board</button>
+          <button onClick={() => setView('calendar')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${view === 'calendar' ? 'bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400 font-medium' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700/50'}`}><CalendarDays className="w-5 h-5" /> Calendar</button>
+          <div className="flex items-center justify-between px-4 pt-6 pb-2"><div className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Projects</div><button onClick={() => setIsProjectModalOpen(true)} className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded text-gray-500 transition-colors"><Plus className="w-4 h-4" /></button></div>
+          {projects.map(p => <div key={p.id} className="flex items-center gap-3 px-4 py-2 text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white cursor-pointer transition-colors"><span className={`w-2 h-2 rounded-full bg-${p.color}-500`} style={{backgroundColor: p.color === 'blue' ? '#3b82f6' : p.color === 'purple' ? '#a855f7' : '#9ca3af'}}></span>{p.name}</div>)}
+        </nav>
+        <div className="p-4 space-y-2 border-t border-gray-100 dark:border-gray-700">
+            <button onClick={() => setIsSettingsModalOpen(true)} className="w-full flex items-center gap-3 px-4 py-2 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700/50 rounded-xl transition-colors"><Settings className="w-5 h-5" /> Settings & Data</button>
+            <div className="bg-gray-900 dark:bg-gray-950 rounded-xl p-4 text-white shadow-xl">
+              <div className="flex justify-between items-center mb-2"><span className="text-xs font-bold text-gray-400 tracking-wider">FOCUS</span><span className={`text-[10px] px-2 py-0.5 rounded-full ${pomoMode === 'work' ? 'bg-red-500/20 text-red-400' : 'bg-green-500/20 text-green-400'}`}>{pomoMode.toUpperCase()}</span></div>
+              <div className="text-3xl font-mono font-bold mb-3 text-center tracking-widest">{Math.floor(pomoTime / 60).toString().padStart(2, '0')}:{(pomoTime % 60).toString().padStart(2, '0')}</div>
+              <div className="flex justify-center gap-2"><button onClick={() => setPomoActive(!pomoActive)} className="p-2 bg-white/10 hover:bg-white/20 rounded-lg">{pomoActive ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}</button><button onClick={() => { setPomoActive(false); setPomoTime(pomoMode === 'work' ? 25 * 60 : 5 * 60); }} className="p-2 bg-white/10 hover:bg-white/20 rounded-lg"><RotateCcw className="w-4 h-4" /></button></div>
+            </div>
+        </div>
+      </aside>
+
+      <main className="flex-1 flex flex-col h-full overflow-hidden relative">
+        <header className="h-16 border-b border-gray-100 dark:border-gray-700 bg-white/80 dark:bg-gray-800/80 backdrop-blur-md flex items-center justify-between px-4 md:px-8 z-10 shrink-0">
+           <div className="flex items-center gap-4">
+             <button onClick={() => setSidebarOpen(!sidebarOpen)} className="md:hidden p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><Menu className="w-5 h-5" /></button>
+             <div className="relative hidden sm:block w-64"><Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" /><input type="text" placeholder="Search tasks..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full pl-10 pr-4 py-2 bg-gray-100 dark:bg-gray-700/50 border-none rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" /></div>
+           </div>
+           <div className="flex items-center gap-3">
+            <div className="relative">
+              <button onClick={startListening} disabled={isListening || isProcessingVoice} className={`p-2 rounded-lg transition-all ${isListening ? 'bg-red-100 text-red-600 animate-pulse' : isProcessingVoice ? 'bg-blue-100 text-blue-600' : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700'}`}>{isProcessingVoice ? <Loader2 className="w-5 h-5 animate-spin" /> : isListening ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}</button>
+              {voiceError && <div className="absolute top-10 right-0 w-48 bg-red-50 text-red-600 text-xs p-2 rounded shadow-lg border border-red-100 z-50">{voiceError}</div>}
+            </div>
+             <button onClick={() => setDarkMode(!darkMode)} className="p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors">{darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}</button>
+             <button onClick={() => { setEditingTask(null); setIsTaskModalOpen(true); }} className="hidden sm:flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-500/30 transition-all transform active:scale-95"><Plus className="w-4 h-4" /> New Task</button>
+           </div>
+        </header>
+
+        <div className="flex-1 overflow-hidden p-4 md:p-8 relative">
+           {(isListening || isProcessingVoice) && (
+             <div className="absolute inset-0 z-50 bg-white/60 dark:bg-gray-900/60 backdrop-blur-sm flex flex-col items-center justify-center animate-in fade-in duration-200">
+               <div className="bg-white dark:bg-gray-800 p-8 rounded-3xl shadow-2xl flex flex-col items-center gap-6 border border-gray-100 dark:border-gray-700 max-w-lg w-full mx-4">
+                 <div className={`p-5 rounded-full ${isProcessingVoice ? 'bg-blue-50 dark:bg-blue-900/30' : 'bg-red-50 dark:bg-red-900/30'}`}>{isProcessingVoice ? <Sparkles className="w-10 h-10 text-blue-600 animate-pulse" /> : <div className="relative"><Mic className="w-10 h-10 text-red-500" /><span className="absolute -top-1 -right-1 w-3 h-3 bg-red-500 rounded-full animate-ping" /></div>}</div>
+                 <div className="text-center w-full"><h3 className="font-bold text-2xl text-gray-800 dark:text-white mb-2">{isProcessingVoice ? 'Analyzing...' : 'Listening...'}</h3><div className="min-h-[60px] p-4 bg-gray-50 dark:bg-gray-900/50 rounded-xl border border-gray-100 dark:border-gray-700 w-full text-center">{voiceTranscript ? <p className="text-lg text-gray-700 dark:text-gray-300 font-medium">"{voiceTranscript}"</p> : <p className="text-gray-400 italic">Say "Call Mom tomorrow at 5pm"</p>}</div>{isProcessingVoice && <p className="text-xs text-blue-500 font-medium mt-4 animate-pulse">EXTRACTING DETAILS</p>}</div>
+                 {isListening && <button onClick={() => { try{ (window as any).SpeechRecognition?.stop() }catch(e){} setIsListening(false); }} className="px-6 py-2 rounded-full bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-600 dark:text-gray-300 font-medium text-sm transition-colors">Cancel</button>}
+               </div>
+             </div>
+           )}
+           {view === 'kanban' ? (
+             <div className="flex h-full gap-6 overflow-x-auto pb-4 snap-x">
+               <KanbanColumn 
+                 title="Backlog" 
+                 status="backlog" 
+                 tasks={filteredTasks.filter(t => t.status === 'backlog')}
+                 selectedTaskIds={selectedTaskIds}
+                 onDrop={onDrop}
+                 onDragOver={onDragOver}
+                 onEdit={(task: Task) => { setEditingTask(task); setIsTaskModalOpen(true); }}
+                 onDelete={handleDeleteTask}
+                 onToggleComplete={handleToggleComplete}
+                 onToggleSelect={handleToggleSelection}
+                 onDragStart={onDragStart}
+               />
+               <KanbanColumn 
+                 title="To Do" 
+                 status="todo" 
+                 tasks={filteredTasks.filter(t => t.status === 'todo')}
+                 selectedTaskIds={selectedTaskIds}
+                 onDrop={onDrop}
+                 onDragOver={onDragOver}
+                 onEdit={(task: Task) => { setEditingTask(task); setIsTaskModalOpen(true); }}
+                 onDelete={handleDeleteTask}
+                 onToggleComplete={handleToggleComplete}
+                 onToggleSelect={handleToggleSelection}
+                 onDragStart={onDragStart}
+               />
+               <KanbanColumn 
+                 title="In Progress" 
+                 status="in-progress" 
+                 tasks={filteredTasks.filter(t => t.status === 'in-progress')}
+                 selectedTaskIds={selectedTaskIds}
+                 onDrop={onDrop}
+                 onDragOver={onDragOver}
+                 onEdit={(task: Task) => { setEditingTask(task); setIsTaskModalOpen(true); }}
+                 onDelete={handleDeleteTask}
+                 onToggleComplete={handleToggleComplete}
+                 onToggleSelect={handleToggleSelection}
+                 onDragStart={onDragStart}
+               />
+               <KanbanColumn 
+                 title="Done" 
+                 status="done" 
+                 tasks={filteredTasks.filter(t => t.status === 'done')}
+                 selectedTaskIds={selectedTaskIds}
+                 onDrop={onDrop}
+                 onDragOver={onDragOver}
+                 onEdit={(task: Task) => { setEditingTask(task); setIsTaskModalOpen(true); }}
+                 onDelete={handleDeleteTask}
+                 onToggleComplete={handleToggleComplete}
+                 onToggleSelect={handleToggleSelection}
+                 onDragStart={onDragStart}
+               />
+             </div>
+           ) : <CalendarView tasks={tasks} onEdit={(task) => { setEditingTask(task); setIsTaskModalOpen(true); }} />}
+           
+           {selectedTaskIds.length > 0 && (
+              <div className="absolute bottom-6 left-1/2 -translate-x-1/2 bg-gray-900 text-white dark:bg-white dark:text-gray-900 px-6 py-3 rounded-full shadow-2xl flex items-center gap-4 animate-in slide-in-from-bottom-6 z-40">
+                <span className="font-medium text-sm border-r border-gray-700 dark:border-gray-200 pr-4">{selectedTaskIds.length} Selected</span>
+                <button onClick={() => setSelectedTaskIds([])} className="text-sm text-gray-400 hover:text-white dark:text-gray-500 dark:hover:text-gray-900">Clear</button>
+                <button onClick={handleBulkDelete} className="flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-full text-sm font-medium transition-colors"><Trash2 className="w-4 h-4" /> Delete</button>
+              </div>
+           )}
+        </div>
+        <button onClick={() => { setEditingTask(null); setIsTaskModalOpen(true); }} className="md:hidden fixed bottom-6 right-6 w-14 h-14 bg-blue-600 text-white rounded-full shadow-xl shadow-blue-600/40 flex items-center justify-center z-40 active:scale-90 transition-transform"><Plus className="w-6 h-6" /></button>
+      </main>
+
+      <Modal isOpen={isTaskModalOpen} onClose={() => setIsTaskModalOpen(false)} title={editingTask ? 'Edit Task' : (aiDraftTask ? 'Review AI Task' : 'New Task')}><TaskForm editingTask={editingTask} initialData={aiDraftTask} projects={projects} onClose={() => setIsTaskModalOpen(false)} onSave={handleSaveTask} onDelete={handleDeleteTask} /></Modal>
+      <Modal isOpen={isProjectModalOpen} onClose={() => setIsProjectModalOpen(false)} title="New Project"><form onSubmit={handleCreateProject} className="space-y-4"><div><label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Project Name</label><input type="text" value={newProjectName} onChange={e => setNewProjectName(e.target.value)} className="w-full px-4 py-2 rounded-xl border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white outline-none" placeholder="e.g. Shopping, Work" autoFocus /></div><div><label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Color</label><div className="flex gap-2">{[{name: 'blue', class: 'bg-blue-500'}, {name: 'green', class: 'bg-green-500'}, {name: 'red', class: 'bg-red-500'}, {name: 'purple', class: 'bg-purple-500'}, {name: 'amber', class: 'bg-amber-500'}, {name: 'pink', class: 'bg-pink-500'}].map(c => <button key={c.name} type="button" onClick={() => setNewProjectColor(c.name)} className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${newProjectColor === c.name ? 'ring-2 ring-offset-2 ring-gray-400 dark:ring-gray-500' : ''} ${c.class}`}>{newProjectColor === c.name && <CheckCircle2 className="w-4 h-4 text-white" />}</button>)}</div></div><div className="flex justify-end gap-2 pt-4"><button type="button" onClick={() => setIsProjectModalOpen(false)} className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded-lg dark:text-gray-300 dark:hover:bg-gray-700">Cancel</button><button type="submit" className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700">Create Project</button></div></form></Modal>
+      
+      {/* Settings Modal */}
+      <Modal isOpen={isSettingsModalOpen} onClose={() => setIsSettingsModalOpen(false)} title="Settings & Data">
+        <div className="space-y-6">
+          <div>
+            <h3 className="font-medium text-gray-900 dark:text-white mb-2">Authenticated User</h3>
+            <div className="p-3 bg-gray-100 dark:bg-gray-700 rounded-lg font-mono text-xs text-gray-600 dark:text-gray-300 break-all">
+              {HARDCODED_USER.email}
+            </div>
+            <p className="text-xs text-green-600 dark:text-green-400 mt-2 flex items-center gap-1">
+               <CheckCircle2 className="w-3 h-3" /> Data is persisted to App-Public storage.
+            </p>
+          </div>
+          
+          <div className="grid grid-cols-2 gap-4">
+            <button onClick={handleExportData} className="flex flex-col items-center justify-center p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-900 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors">
+              <Download className="w-6 h-6 text-blue-600 dark:text-blue-400 mb-2" />
+              <span className="font-medium text-sm text-blue-700 dark:text-blue-300">Export JSON</span>
+            </button>
+            <label className="flex flex-col items-center justify-center p-4 bg-green-50 dark:bg-green-900/20 border border-green-100 dark:border-green-900 rounded-xl hover:bg-green-100 dark:hover:bg-green-900/40 transition-colors cursor-pointer">
+              <Upload className="w-6 h-6 text-green-600 dark:text-green-400 mb-2" />
+              <span className="font-medium text-sm text-green-700 dark:text-green-300">Import JSON</span>
+              <input type="file" accept=".json" onChange={handleImportData} className="hidden" />
+            </label>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
